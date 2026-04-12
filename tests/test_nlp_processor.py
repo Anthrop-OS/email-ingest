@@ -1,6 +1,7 @@
+import hashlib
 import pytest
 from unittest.mock import patch, MagicMock
-from modules.nlp_processor import NLPProcessor, LLMResponse
+from modules.nlp_processor import NLPProcessor, LLMResponse, DEFAULT_SYSTEM_PROMPT
 from core.config_loader import LLMProviderConfig
 from core.persistence import PersistenceManager
 from core.content_hasher import compute_email_fingerprint
@@ -131,4 +132,106 @@ def test_force_reprocess_ignores_cache(mock_openai_class, mock_llm_config, persi
     
     assert res.priority == "High"
     assert res.summary == "Fresh result"
+
+
+# ── System prompt injection tests ─────────────────────────────────
+
+@patch("openai.OpenAI")
+def test_custom_system_prompt_passed_to_llm(mock_openai_class, mock_llm_config, persistence):
+    """When a custom system_prompt is provided, it should be used in the LLM call."""
+    mock_client = MagicMock()
+    mock_openai_class.return_value = mock_client
+
+    mock_completion = MagicMock()
+    mock_completion.choices[0].message.content = '{"priority": "Low", "summary": "test", "key_entities": [], "action_required": false}'
+    mock_client.chat.completions.create.return_value = mock_completion
+
+    custom_prompt = "You are a custom email classifier. Classify emails."
+    processor = NLPProcessor(mock_llm_config, persistence, system_prompt=custom_prompt)
+
+    email_data = {"uid": 700, "account_id": "acct", "subject": "Test", "body": "Hello"}
+    content_hash = compute_email_fingerprint(email_data)
+
+    with patch.dict("os.environ", {"DUMMY_KEY": "sk-12345"}):
+        processor.process_email(email_data, content_hash)
+
+    call_args = mock_client.chat.completions.create.call_args
+    messages = call_args.kwargs.get("messages") or call_args[1].get("messages")
+    assert messages[0]["content"] == custom_prompt
+
+
+@patch("openai.OpenAI")
+def test_default_system_prompt_used_when_none(mock_openai_class, mock_llm_config, persistence):
+    """When no custom prompt is provided, DEFAULT_SYSTEM_PROMPT should be used."""
+    mock_client = MagicMock()
+    mock_openai_class.return_value = mock_client
+
+    mock_completion = MagicMock()
+    mock_completion.choices[0].message.content = '{"priority": "Low", "summary": "test", "key_entities": [], "action_required": false}'
+    mock_client.chat.completions.create.return_value = mock_completion
+
+    processor = NLPProcessor(mock_llm_config, persistence)
+
+    email_data = {"uid": 701, "account_id": "acct", "subject": "Test", "body": "Hello"}
+    content_hash = compute_email_fingerprint(email_data)
+
+    with patch.dict("os.environ", {"DUMMY_KEY": "sk-12345"}):
+        processor.process_email(email_data, content_hash)
+
+    call_args = mock_client.chat.completions.create.call_args
+    messages = call_args.kwargs.get("messages") or call_args[1].get("messages")
+    assert messages[0]["content"] == DEFAULT_SYSTEM_PROMPT
+
+
+# ── Version key tests ─────────────────────────────────────────────
+
+def test_version_key_default(mock_llm_config, persistence):
+    """Without custom prompt, version_key should equal config.model."""
+    processor = NLPProcessor(mock_llm_config, persistence, is_dry_run=True)
+    assert processor.version_key == mock_llm_config.model
+
+
+def test_version_key_with_custom_prompt(mock_llm_config, persistence):
+    """With custom prompt, version_key should include prompt hash."""
+    custom_prompt = "Custom triage instructions"
+    processor = NLPProcessor(mock_llm_config, persistence, is_dry_run=True, system_prompt=custom_prompt)
+
+    expected_hash = hashlib.sha256(custom_prompt.encode()).hexdigest()[:8]
+    expected_key = f"{mock_llm_config.model}|p:{expected_hash}"
+    assert processor.version_key == expected_key
+
+
+@patch("openai.OpenAI")
+def test_cache_miss_on_prompt_change(mock_openai_class, mock_llm_config, persistence):
+    """Changing the system_prompt should cause a cache miss for the same email."""
+    mock_client = MagicMock()
+    mock_openai_class.return_value = mock_client
+
+    mock_completion = MagicMock()
+    mock_completion.choices[0].message.content = '{"priority": "High", "summary": "result", "key_entities": [], "action_required": true}'
+    mock_client.chat.completions.create.return_value = mock_completion
+
+    email_data = {"uid": 800, "account_id": "acct", "subject": "Test", "body": "Body"}
+    content_hash = compute_email_fingerprint(email_data)
+
+    prompt_v1 = "Prompt version 1"
+    prompt_v2 = "Prompt version 2"
+
+    # Process with prompt v1
+    nlp1 = NLPProcessor(mock_llm_config, persistence, system_prompt=prompt_v1)
+    with patch.dict("os.environ", {"DUMMY_KEY": "sk-12345"}):
+        nlp1.process_email(email_data, content_hash)
+    assert nlp1.last_cache_hit is False  # First call, no cache
+
+    # Process same email with prompt v1 again — should hit cache
+    nlp1b = NLPProcessor(mock_llm_config, persistence, system_prompt=prompt_v1)
+    with patch.dict("os.environ", {"DUMMY_KEY": "sk-12345"}):
+        nlp1b.process_email(email_data, content_hash)
+    assert nlp1b.last_cache_hit is True
+
+    # Process same email with prompt v2 — should miss cache
+    nlp2 = NLPProcessor(mock_llm_config, persistence, system_prompt=prompt_v2)
+    with patch.dict("os.environ", {"DUMMY_KEY": "sk-12345"}):
+        nlp2.process_email(email_data, content_hash)
+    assert nlp2.last_cache_hit is False
 
