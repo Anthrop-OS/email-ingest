@@ -275,7 +275,7 @@ def main():
                                 run_id=run_id, account_id=account.account_id,
                                 uid=uid or 0, content_hash=content_hash,
                                 email_data=email_data, nlp_result=result_dict,
-                                model_version=config.llm_provider.model,
+                                model_version=nlp.version_key,
                             )
                     except Exception as e:
                         total_errors += 1
@@ -296,7 +296,7 @@ def main():
                                 run_id=run_id, account_id=account.account_id,
                                 uid=uid or 0, content_hash=content_hash,
                                 email_data=email_data, nlp_result=fallback_dict,
-                                model_version=config.llm_provider.model,
+                                model_version=nlp.version_key,
                             )
                         # Note: We do NOT set overall_success = False here anymore! Cursor is allowed to pass!
 

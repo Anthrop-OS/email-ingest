@@ -1,4 +1,5 @@
 import json
+import hashlib
 import time
 import logging
 from typing import Dict, Any, Tuple, List, Optional
@@ -8,6 +9,31 @@ from core.config_loader import LLMProviderConfig
 from core.persistence import PersistenceManager
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_SYSTEM_PROMPT = """You are a high-performance Email Triage AI. Your goal is to extract maximum utility from an email with minimum tokens.
+
+CRITICAL RULES:
+1. **Summary (Balanced)**: Exactly one sentence. Use the structure "[Sender] [Action/Event] regarding [Subject/Product], [Crucial Status/Deadline]".
+   Avoid filler phrases like "This email is about...".
+2. **Key Entities**: Extract ONLY the following if present:
+   - Specific Identifiers: Order numbers, tracking IDs, flight confirmation codes.
+   - Specific Deadlines: Dates and times for actions or arrivals.
+   - Money/Amounts: Total costs or refunds.
+   - Key People/Locations: Relevant specific names or destinations.
+3. **Priority Triage**:
+   - HIGH: Security alerts, urgent human-to-human requests needing immediate reply, or severe service outages.
+   - MEDIUM: Scheduled events (flights, meetings), expiring deadlines (>24h), or non-urgent human inquiries.
+   - LOW: Transactional receipts, shipping notifications, newsletters, or generic status updates.
+   - SPAM: Unsolicited marketing, obvious junk.
+
+Output strictly in JSON conforming to this schema:
+{
+  "priority": "High/Medium/Low/Spam",
+  "summary": "...",
+  "key_entities": ["str"],
+  "action_required": true/false
+}"""
+
 
 class LLMResponse(BaseModel):
     original_uid: int
@@ -19,11 +45,13 @@ class LLMResponse(BaseModel):
 
 class NLPProcessor:
     def __init__(self, config: LLMProviderConfig, persistence: PersistenceManager,
-                 is_dry_run: bool = False, force_reprocess: bool = False):
+                 is_dry_run: bool = False, force_reprocess: bool = False,
+                 system_prompt: Optional[str] = None):
         self.config = config
         self.persistence = persistence
         self.dry_run = is_dry_run
         self.force_reprocess = force_reprocess
+        self._system_prompt = system_prompt
         self.client = None
         self._last_call_time: Optional[float] = None
         self.last_cache_hit: bool = False
@@ -34,6 +62,23 @@ class NLPProcessor:
                 f"Using remote LLM provider '{config.provider_type}' (model={config.model}). "
                 f"API calls incur costs. Rate limit: {config.rate_limit_rpm} RPM."
             )
+
+    def _compute_version_key(self) -> str:
+        """Compute a cache version key that includes prompt identity.
+
+        When a custom system_prompt is provided, the key encodes both the
+        model name and an 8-char SHA-256 fingerprint of the prompt so that
+        prompt changes automatically invalidate the cache for new emails
+        without clearing old cached results.
+        """
+        if self._system_prompt is not None:
+            prompt_hash = hashlib.sha256(self._system_prompt.encode()).hexdigest()[:8]
+            return f"{self.config.model}|p:{prompt_hash}"
+        return self.config.model
+
+    @property
+    def version_key(self) -> str:
+        return self._compute_version_key()
 
     def _init_client(self):
         if self.client is None and not self.dry_run:
@@ -93,7 +138,7 @@ class NLPProcessor:
 
         # ── Cache check (unless force_reprocess) ──────────────────────
         if not self.force_reprocess:
-            cached = self.persistence.get_cached_nlp(content_hash, model_version=self.config.model)
+            cached = self.persistence.get_cached_nlp(content_hash, model_version=self._compute_version_key())
             if cached:
                 logger.debug(f"NLP cache HIT for UID {uid} (hash={content_hash})")
                 self.last_cache_hit = True
@@ -112,7 +157,7 @@ class NLPProcessor:
             account_id=email_data.get("account_id", ""),
             uid=uid or 0,
             result=result.model_dump(),
-            model_version=self.config.model
+            model_version=self._compute_version_key()
         )
 
         return result
@@ -121,32 +166,8 @@ class NLPProcessor:
                   is_truncated: bool, uid: Optional[int]) -> LLMResponse:
         """Execute the actual LLM API call."""
         self._init_client()
-        
-        system_prompt = """
-        You are a high-performance Email Triage AI. Your goal is to extract maximum utility from an email with minimum tokens.
-        
-        CRITICAL RULES:
-        1. **Summary (Balanced)**: Exactly one sentence. Use the structure "[Sender] [Action/Event] regarding [Subject/Product], [Crucial Status/Deadline]". 
-           Avoid filler phrases like "This email is about...".
-        2. **Key Entities**: Extract ONLY the following if present:
-           - Specific Identifiers: Order numbers, tracking IDs, flight confirmation codes.
-           - Specific Deadlines: Dates and times for actions or arrivals.
-           - Money/Amounts: Total costs or refunds.
-           - Key People/Locations: Relevant specific names or destinations.
-        3. **Priority Triage**:
-           - HIGH: Security alerts, urgent human-to-human requests needing immediate reply, or severe service outages.
-           - MEDIUM: Scheduled events (flights, meetings), expiring deadlines (>24h), or non-urgent human inquiries.
-           - LOW: Transactional receipts, shipping notifications, newsletters, or generic status updates.
-           - SPAM: Unsolicited marketing, obvious junk.
-        
-        Output strictly in JSON conforming to this schema:
-        {
-          "priority": "High/Medium/Low/Spam",
-          "summary": "...",
-          "key_entities": ["str"],
-          "action_required": true/false
-        }
-        """
+
+        system_prompt = self._system_prompt or DEFAULT_SYSTEM_PROMPT
         
         user_prompt = f"""
         Subject: {email_data.get('subject', 'None')}
